@@ -1,9 +1,10 @@
-// MEGA.nz relay Worker — Cloudflare Workers (ES modules)
-// Full folder + file support.
+// MEGA.nz relay Worker — recursive folder tree + file download
+// Cloudflare Workers (ES modules)
 
 const MEGA_API = "https://g.api.mega.co.nz/cs";
+const MAX_FILES = 5000;
 
-// --- helpers ----------------------------------------------------------------
+// --- base64 helpers ---------------------------------------------------------
 function b64ToBytes(b64) {
   const bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/"));
   const out = new Uint8Array(bin.length);
@@ -39,7 +40,7 @@ function u64le(n) {
   return concat(u32le(lo), u32le(hi));
 }
 
-// --- MEGA link parsing ------------------------------------------------------
+// --- link parsing -----------------------------------------------------------
 function parseMegaLink(link) {
   let url;
   try { url = new URL(link); } catch { return null; }
@@ -52,32 +53,23 @@ function parseMegaLink(link) {
   const hash = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
   return { kind, id, key: hash };
 }
-
 function decodeKey(keyStr) {
-  const raw = megaB64ToBytes(keyStr);
-  return raw;
+  return megaB64ToBytes(keyStr);
 }
 
-// --- AES-CBC decrypt helper (WebCrypto) ------------------------------------
-async function aesCbcDecrypt(keyBytes, ivBytes, data) {
+// --- AES-CBC helpers --------------------------------------------------------
+async function aesCbcDecrypt(keyBytes, data) {
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
-  const out = await crypto.subtle.decrypt({ name: "AES-CBC", iv: ivBytes }, key, data);
+  const out = await crypto.subtle.decrypt({ name: "AES-CBC", iv: new Uint8Array(16) }, key, data);
   return new Uint8Array(out);
 }
-async function aesEcbDecrypt(keyBytes, data) {
-  // WebCrypto AES-CBC with zero IV and one block padding? MEGA uses AES-CBC with zero IV
-  // and no padding on key blocks. Best-effort: use CBC with zero IV, strip nothing.
-  return aesCbcDecrypt(keyBytes, new Uint8Array(16), data);
-}
 
-// --- Attribute decryption (name) -------------------------------------------
+// --- decrypt attribute (filename) -------------------------------------------
 async function decryptAttr(attrB64, aesKey) {
+  if (!attrB64) return null;
   try {
-    const raw = b64ToBytes(attrB64);
-    // MEGA attr blob: first 4 bytes "MEGA", then ciphertext
-    const ct = raw;
-    const plain = await aesCbcDecrypt(aesKey, new Uint8Array(16), ct);
-    // plaintext: "MEGA" + JSON
+    const ct = b64ToBytes(attrB64);
+    const plain = await aesCbcDecrypt(aesKey.slice(0, 16), ct);
     let start = 0;
     if (plain[0] === 0x4d && plain[1] === 0x45 && plain[2] === 0x47 && plain[3] === 0x41) start = 4;
     const jsonStr = new TextDecoder().decode(plain.slice(start));
@@ -86,6 +78,24 @@ async function decryptAttr(attrB64, aesKey) {
   } catch {
     return null;
   }
+}
+
+// --- decrypt node key (k field: "handle:base64") ---------------------------
+async function decryptNodeKey(nodeK, parentKeyBytes) {
+  if (!nodeK) return null;
+  const idx = nodeK.indexOf(":");
+  const keyB64 = idx >= 0 ? nodeK.slice(idx + 1) : nodeK;
+  let raw;
+  try { raw = megaB64ToBytes(keyB64); } catch { return null; }
+  if (raw.length === 0) return null;
+  // Try AES-CBC decrypt with parent key
+  try {
+    const dec = await aesCbcDecrypt(parentKeyBytes.slice(0, 16), raw);
+    if (dec.length >= 16) return dec;
+  } catch { /* fall through */ }
+  // Maybe raw is already plaintext key (some older shares)
+  if (raw.length >= 16 && raw.length <= 32) return raw;
+  return null;
 }
 
 // --- MEGA API ---------------------------------------------------------------
@@ -109,37 +119,90 @@ async function getFileInfo(handle) {
 }
 
 async function getFolderNodes(handle) {
-  // Correct parameter is n, not p; c:1 requests content, r:1 recursive
-  const r = await apiRequest([{ a: "f", c: 1, r: 1, n: handle }]);
-  const info = r[0];
-  if (!info || info.e) throw new Error("MEGA f error: " + JSON.stringify(info));
-  return info;
-}
-
-// --- Folder node key decryption --------------------------------------------
-// MEGA folder node k field: "handle:base64key"
-// The key is AES-CBC encrypted with the folder key (first 16 bytes of link key),
-// zero IV. Decrypted key is 32 bytes (file key) or 16 bytes legacy.
-async function decryptNodeKey(nodeK, folderKeyBytes) {
-  if (!nodeK) return null;
-  const idx = nodeK.indexOf(":");
-  const keyB64 = idx >= 0 ? nodeK.slice(idx + 1) : nodeK;
-  let raw;
-  try { raw = megaB64ToBytes(keyB64); } catch { return null; }
-  // If raw is 32 bytes it may be plaintext key already
-  if (raw.length === 32 || raw.length === 16) {
-    // Try decrypting with folder key (CBC, zero IV)
+  // Try n first (correct per MEGA API), then p fallback
+  let lastErr = null;
+  for (const param of ["n", "p"]) {
     try {
-      const folderAes = folderKeyBytes.slice(0, 16);
-      const dec = await aesCbcDecrypt(folderAes, new Uint8Array(16), raw);
-      if (dec.length === 32 || dec.length === 16) return dec;
-    } catch { /* fall through */ }
-    return raw;
+      const body = [{ a: "f", c: 1, r: 1, [param]: handle }];
+      const r = await apiRequest(body);
+      const info = r[0];
+      if (info && !info.e && Array.isArray(info.f) && info.f.length > 0) {
+        return info;
+      }
+      if (info && !info.e && Array.isArray(info.f)) {
+        // empty but valid — keep trying other param
+        lastErr = info;
+        continue;
+      }
+      lastErr = info;
+    } catch (e) {
+      lastErr = { e: String(e) };
+    }
   }
-  return raw;
+  // Return whatever we got (may be empty)
+  return lastErr || { f: [] };
 }
 
-// --- Resolve link -----------------------------------------------------------
+// --- recursive folder tree resolution --------------------------------------
+async function resolveFolder(folderHandle, rootKeyBytes) {
+  const folder = await getFolderNodes(folderHandle);
+  const nodes = folder.f || [];
+
+  // Build children map: parent handle -> [nodes]
+  const childrenMap = new Map();
+  for (const n of nodes) {
+    const p = n.p || "";
+    if (!childrenMap.has(p)) childrenMap.set(p, []);
+    childrenMap.get(p).push(n);
+  }
+
+  // Determine root nodes: those whose parent is folderHandle OR (if folderHandle
+  // not referenced) nodes with no known parent.
+  let rootNodes = childrenMap.get(folderHandle) || [];
+  if (rootNodes.length === 0) {
+    // Fallback: find nodes whose parent handle is not in the node set
+    const handles = new Set(nodes.map(n => n.h));
+    rootNodes = nodes.filter(n => !n.p || !handles.has(n.p));
+  }
+
+  const files = [];
+  async function walk(nodeList, parentKey, pathPrefix) {
+    for (const n of nodeList) {
+      if (files.length >= MAX_FILES) return;
+      let nodeKey = null;
+      try {
+        nodeKey = await decryptNodeKey(n.k, parentKey);
+      } catch { /* ignore */ }
+      let name = n.h;
+      if (n.a && nodeKey) {
+        const nm = await decryptAttr(n.a, nodeKey);
+        if (nm) name = nm;
+      }
+      if (n.t === 0) {
+        // file
+        const keyStr = nodeKey ? bytesToMegaB64(nodeKey) : "";
+        files.push({
+          handle: n.h,
+          name,
+          path: pathPrefix ? `${pathPrefix}/${name}` : name,
+          size: n.s,
+          key: keyStr,
+          downloadUrl: `/dl/file?h=${n.h}&k=${encodeURIComponent(keyStr)}`,
+        });
+      } else if (n.t === 1 || n.t === 2) {
+        // folder — recurse
+        const subKey = nodeKey || parentKey;
+        const subChildren = childrenMap.get(n.h) || [];
+        await walk(subChildren, subKey, pathPrefix ? `${pathPrefix}/${name}` : name);
+      }
+    }
+  }
+  await walk(rootNodes, rootKeyBytes, "");
+
+  return { files, rawCount: nodes.length, rootNodes: rootNodes.length, childrenKeys: [...childrenMap.keys()] };
+}
+
+// --- resolve link -----------------------------------------------------------
 async function resolveLink(link) {
   const parsed = parseMegaLink(link);
   if (!parsed) throw new Error("Unrecognised MEGA link");
@@ -147,8 +210,7 @@ async function resolveLink(link) {
   if (parsed.kind === "file") {
     const info = await getFileInfo(parsed.id);
     const keyBytes = decodeKey(parsed.key);
-    const aesKey = keyBytes.slice(0, 16);
-    const name = info.at ? await decryptAttr(info.at, aesKey) : null;
+    const name = info.at ? await decryptAttr(info.at, keyBytes) : null;
     return {
       kind: "file",
       id: parsed.id,
@@ -158,49 +220,22 @@ async function resolveLink(link) {
     };
   }
 
-  // Folder
-  const folderKeyBytes = decodeKey(parsed.key);
-  const folder = await getFolderNodes(parsed.id);
-  const nodes = folder.f || [];
-
-  // Map handle -> node
-  const byHandle = new Map();
-  for (const n of nodes) byHandle.set(n.h, n);
-
-  const files = [];
-  for (const n of nodes) {
-    if (n.t !== 0) continue; // 0 = file, 1 = folder
-    let fileKey = null;
-    try {
-      fileKey = await decryptNodeKey(n.k, folderKeyBytes);
-    } catch { /* ignore */ }
-    let name = n.h;
-    if (n.a && fileKey) {
-      try {
-        const nm = await decryptAttr(n.a, fileKey.slice(0, 16));
-        if (nm) name = nm;
-      } catch { /* ignore */ }
-    }
-    // Build a file link the /dl endpoint can consume
-    const keyStr = fileKey ? bytesToMegaB64(fileKey) : "";
-    files.push({
-      handle: n.h,
-      name,
-      size: n.s,
-      key: keyStr,
-      downloadUrl: `/dl/file?h=${n.h}&k=${encodeURIComponent(keyStr)}`,
-    });
-  }
-
+  const rootKeyBytes = decodeKey(parsed.key);
+  const result = await resolveFolder(parsed.id, rootKeyBytes);
   return {
     kind: "folder",
     id: parsed.id,
-    count: files.length,
-    files,
+    count: result.files.length,
+    debug: {
+      apiNodesReturned: result.rawCount,
+      rootNodesFound: result.rootNodes,
+      uniqueParents: result.childrenKeys.slice(0, 10),
+    },
+    files: result.files,
   };
 }
 
-// --- Worker routing ---------------------------------------------------------
+// --- worker routing ---------------------------------------------------------
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -215,20 +250,20 @@ export default {
       const link = url.searchParams.get("link");
       if (!link) return json({ error: "missing link" }, 400);
       try {
-        const result = await resolveLink(link);
-        return json(result);
+        return json(await resolveLink(link));
       } catch (e) {
         return json({ error: String(e.message || e) }, 500);
       }
     }
 
-    if (url.pathname === "/dl") {
-      const link = url.searchParams.get("link");
-      if (!link) return json({ error: "missing link" }, 400);
+    if (url.pathname === "/api/debugfolder") {
+      const handle = url.searchParams.get("h");
+      if (!handle) return json({ error: "missing h" }, 400);
       try {
-        return await handleDownload(request, link);
+        const r = await getFolderNodes(handle);
+        return json(r);
       } catch (e) {
-        return new Response("Relay error: " + (e.message || e), { status: 502 });
+        return json({ error: String(e.message || e) }, 500);
       }
     }
 
@@ -237,8 +272,17 @@ export default {
       const k = url.searchParams.get("k");
       if (!h || !k) return json({ error: "missing h or k" }, 400);
       try {
-        const fileLink = `https://mega.nz/file/${h}#${k}`;
-        return await handleDownload(request, fileLink);
+        return await handleDownload(request, `https://mega.nz/file/${h}#${k}`);
+      } catch (e) {
+        return new Response("Relay error: " + (e.message || e), { status: 502 });
+      }
+    }
+
+    if (url.pathname === "/dl") {
+      const link = url.searchParams.get("link");
+      if (!link) return json({ error: "missing link" }, 400);
+      try {
+        return await handleDownload(request, link);
       } catch (e) {
         return new Response("Relay error: " + (e.message || e), { status: 502 });
       }
@@ -255,11 +299,11 @@ function json(obj, status = 200) {
   });
 }
 
-// --- Download handler -------------------------------------------------------
+// --- download handler -------------------------------------------------------
 async function handleDownload(request, link) {
   const parsed = parseMegaLink(link);
   if (!parsed) throw new Error("Unrecognised MEGA link");
-  if (parsed.kind !== "file") throw new Error("Folder link — use /api/resolve then per-file /dl/file");
+  if (parsed.kind !== "file") throw new Error("Folder link — resolve first");
 
   const info = await getFileInfo(parsed.id);
   const keyBytes = decodeKey(parsed.key);
@@ -316,7 +360,6 @@ function keystreamBlock(aes, nonce, blockIdx) {
   if (_ksCache.size > 8192) _ksCache.clear();
   return ks;
 }
-
 async function decryptChunk(cipher, fileOffset, aesKey, nonce) {
   const aes = new AES128(aesKey);
   const out = new Uint8Array(cipher.length);
@@ -329,14 +372,12 @@ async function decryptChunk(cipher, fileOffset, aesKey, nonce) {
   }
   return out;
 }
-
 async function decryptAndStream(megaRes, aesKey, nonce, start, end, headers, status, total) {
   const body = megaRes.body;
   if (!body) throw new Error("MEGA response has no body");
   const reader = body.getReader();
   let filePos = start;
   let pending = new Uint8Array(0);
-
   const outStream = new ReadableStream({
     async pull(controller) {
       while (pending.length < 1 << 16) {
@@ -353,7 +394,6 @@ async function decryptAndStream(megaRes, aesKey, nonce, start, end, headers, sta
     },
     cancel() { reader.cancel(); },
   });
-
   return new Response(outStream, { status, headers });
 }
 
@@ -445,7 +485,7 @@ class AES128 {
   }
 }
 
-// --- Landing page -----------------------------------------------------------
+// --- landing page -----------------------------------------------------------
 const LANDING_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -455,9 +495,9 @@ const LANDING_HTML = `<!doctype html>
 <style>
   :root { color-scheme: dark; }
   body { font-family: system-ui, sans-serif; background: #0b0d10; color: #e6e9ef;
-         margin: 0; padding: 20px; }
-  .card { max-width: 900px; margin: 20px auto; background: #14181d; border: 1px solid #232a33;
-          border-radius: 14px; padding: 24px; }
+         margin: 0; padding: 16px; }
+  .card { max-width: 900px; margin: 16px auto; background: #14181d; border: 1px solid #232a33;
+          border-radius: 14px; padding: 20px; }
   h1 { margin: 0 0 6px; font-size: 22px; }
   p { color: #8b94a3; margin: 0 0 18px; font-size: 14px; }
   input { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 14px;
@@ -467,16 +507,17 @@ const LANDING_HTML = `<!doctype html>
   button.dl { background: #2e7d32; margin-top: 0; padding: 6px 10px; font-size: 12px; }
   button.all { background: #b26a00; }
   .row { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1e242c; }
-  .row .name { flex: 1; font-size: 13px; word-break: break-all; }
-  .row .size { color: #8b94a3; font-size: 12px; white-space: nowrap; }
+  .row .name { flex: 1; font-size: 12px; word-break: break-all; color: #cfd6e0; }
+  .row .size { color: #8b94a3; font-size: 11px; white-space: nowrap; }
+  .dbg { margin-top: 12px; font-size: 11px; color: #6e7887; }
   pre { background: #0e1216; border: 1px solid #232a33; border-radius: 10px;
-        padding: 12px; overflow: auto; font-size: 12px; color: #a9b3c2; max-height: 300px; }
+        padding: 10px; overflow: auto; font-size: 11px; color: #a9b3c2; max-height: 200px; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>MEGA Relay</h1>
-    <p>Paste a MEGA file or folder link.</p>
+    <p>Paste a MEGA file or folder link. Nested folders supported.</p>
     <input id="link" placeholder="https://mega.nz/folder/XXXX#YYYY  or  /file/XXXX#YYYY">
     <button id="go">Resolve</button>
     <div id="out"></div>
@@ -501,15 +542,22 @@ const LANDING_HTML = `<!doctype html>
       } else {
         let html = '<div class="row"><div class="name">'+j.count+' files</div>'+
           '<button class="dl all" id="dlall">Download All</button></div>';
-        j.files.forEach((f, i) => {
-          html += '<div class="row"><div class="name">'+esc(f.name)+'</div>'+
+        (j.files || []).forEach((f, i) => {
+          html += '<div class="row"><div class="name">'+esc(f.path || f.name)+'</div>'+
                   '<div class="size">'+fmt(f.size)+'</div>'+
                   '<a href="'+f.downloadUrl+'"><button class="dl">Download</button></a></div>';
         });
+        if (j.debug) {
+          html += '<div class="dbg">debug: apiNodes='+j.debug.apiNodesReturned+
+                  ' roots='+j.debug.rootNodes+'</div>' +
+                  '<pre>'+esc(JSON.stringify(j.debug, null, 2))+'</pre>';
+        }
         $("out").innerHTML = html;
-        $("dlall").addEventListener("click", () => {
-          j.files.forEach((f, i) => setTimeout(() => { window.open(f.downloadUrl, "_blank"); }, i * 400));
-        });
+        if ($("dlall")) {
+          $("dlall").addEventListener("click", () => {
+            (j.files || []).forEach((f, i) => setTimeout(() => { window.open(f.downloadUrl, "_blank"); }, i * 400));
+          });
+        }
       }
     } catch (e) {
       $("out").textContent = "Request failed: " + e;
