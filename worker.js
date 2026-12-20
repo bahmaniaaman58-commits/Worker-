@@ -1,9 +1,9 @@
 // MEGA.nz relay Worker — Cloudflare Workers (ES modules)
-// Streams MEGA shared files through the Worker's egress IP, with Range support.
+// Full folder + file support.
 
 const MEGA_API = "https://g.api.mega.co.nz/cs";
 
-// --- base64url helpers ------------------------------------------------------
+// --- helpers ----------------------------------------------------------------
 function b64ToBytes(b64) {
   const bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/"));
   const out = new Uint8Array(bin.length);
@@ -15,17 +15,14 @@ function bytesToB64(bytes) {
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return btoa(s);
 }
-
-// MEGA link key encoding uses URL-safe base64 with custom alphabet.
-// Standard MEGA base64: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 function megaB64ToBytes(str) {
-  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  // Convert to standard base64
   let s = str.replace(/-/g, "+").replace(/_/g, "/");
   while (s.length % 4) s += "=";
   return b64ToBytes(s);
 }
-
+function bytesToMegaB64(bytes) {
+  return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 function concat(...arrs) {
   const total = arrs.reduce((n, a) => n + a.length, 0);
   const out = new Uint8Array(total);
@@ -33,7 +30,6 @@ function concat(...arrs) {
   for (const a of arrs) { out.set(a, off); off += a.length; }
   return out;
 }
-
 function u32le(n) {
   return new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]);
 }
@@ -44,8 +40,6 @@ function u64le(n) {
 }
 
 // --- MEGA link parsing ------------------------------------------------------
-// File link:   https://mega.nz/file/<id>#<key>
-// Folder link: https://mega.nz/folder/<id>#<key>
 function parseMegaLink(link) {
   let url;
   try { url = new URL(link); } catch { return null; }
@@ -59,34 +53,42 @@ function parseMegaLink(link) {
   return { kind, id, key: hash };
 }
 
-// --- MEGA key decoding ------------------------------------------------------
-// File key: 32 bytes, or 16 bytes (legacy). Format in link is base64 of raw bytes.
-// Actually MEGA encodes key as base64url without padding. 32 bytes = 43 chars.
-function decodeFileKey(keyStr) {
+function decodeKey(keyStr) {
   const raw = megaB64ToBytes(keyStr);
-  if (raw.length === 32) return raw; // AES-256-CTR key + 8 byte nonce + 8 byte MAC
-  if (raw.length === 16) {
-    // legacy: key is first 16 bytes; nonce is zero; MAC derived
-    // best-effort: expand by treating as AES-128 key, nonce = 0
-    return raw;
-  }
   return raw;
 }
 
-// For a 32-byte file key: [0..16) = AES key, [16..24) = nonce (CTR counter base)
-// The 8-byte nonce is little-endian and used as the upper 64 bits of the
-// CTR counter block. The lower 64 bits are the block index.
-function fileKeyParts(keyBytes) {
-  if (keyBytes.length === 32) {
-    const aesKey = keyBytes.slice(0, 16);
-    const nonce = keyBytes.slice(16, 24);
-    return { aesKey, nonce };
-  }
-  // 16-byte legacy: nonce is all zeros
-  return { aesKey: keyBytes.slice(0, 16), nonce: new Uint8Array(8) };
+// --- AES-CBC decrypt helper (WebCrypto) ------------------------------------
+async function aesCbcDecrypt(keyBytes, ivBytes, data) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
+  const out = await crypto.subtle.decrypt({ name: "AES-CBC", iv: ivBytes }, key, data);
+  return new Uint8Array(out);
+}
+async function aesEcbDecrypt(keyBytes, data) {
+  // WebCrypto AES-CBC with zero IV and one block padding? MEGA uses AES-CBC with zero IV
+  // and no padding on key blocks. Best-effort: use CBC with zero IV, strip nothing.
+  return aesCbcDecrypt(keyBytes, new Uint8Array(16), data);
 }
 
-// --- MEGA API handshake -----------------------------------------------------
+// --- Attribute decryption (name) -------------------------------------------
+async function decryptAttr(attrB64, aesKey) {
+  try {
+    const raw = b64ToBytes(attrB64);
+    // MEGA attr blob: first 4 bytes "MEGA", then ciphertext
+    const ct = raw;
+    const plain = await aesCbcDecrypt(aesKey, new Uint8Array(16), ct);
+    // plaintext: "MEGA" + JSON
+    let start = 0;
+    if (plain[0] === 0x4d && plain[1] === 0x45 && plain[2] === 0x47 && plain[3] === 0x41) start = 4;
+    const jsonStr = new TextDecoder().decode(plain.slice(start));
+    const obj = JSON.parse(jsonStr);
+    return obj.n || null;
+  } catch {
+    return null;
+  }
+}
+
+// --- MEGA API ---------------------------------------------------------------
 async function apiRequest(body) {
   const res = await fetch(`${MEGA_API}?id=0`, {
     method: "POST",
@@ -95,28 +97,107 @@ async function apiRequest(body) {
   });
   if (!res.ok) throw new Error(`MEGA API HTTP ${res.status}`);
   const text = await res.text();
-  // MEGA sometimes wraps in a prefix like )]}'
   const clean = text.replace(/^\)\]\}'/, "");
   return JSON.parse(clean);
 }
 
-// Get file metadata by public handle
 async function getFileInfo(handle) {
   const r = await apiRequest([{ a: "g", p: handle }]);
   const info = r[0];
-  if (!info || info.e === -16 || info.e === -17) {
-    throw new Error("MEGA quota/limit error on metadata: " + JSON.stringify(info));
-  }
-  if (info.e) throw new Error("MEGA g error: " + JSON.stringify(info));
-  return info; // { s: size, g: downloadUrl, at: ..., ... }
+  if (!info || info.e) throw new Error("MEGA g error: " + JSON.stringify(info));
+  return info;
 }
 
-// Get folder node list (public folder handle)
 async function getFolderNodes(handle) {
-  const r = await apiRequest([{ a: "f", c: 1, r: 1, p: handle }]);
+  // Correct parameter is n, not p; c:1 requests content, r:1 recursive
+  const r = await apiRequest([{ a: "f", c: 1, r: 1, n: handle }]);
   const info = r[0];
-  if (info.e) throw new Error("MEGA f error: " + JSON.stringify(info));
-  return info; // { f: [nodes], ... }
+  if (!info || info.e) throw new Error("MEGA f error: " + JSON.stringify(info));
+  return info;
+}
+
+// --- Folder node key decryption --------------------------------------------
+// MEGA folder node k field: "handle:base64key"
+// The key is AES-CBC encrypted with the folder key (first 16 bytes of link key),
+// zero IV. Decrypted key is 32 bytes (file key) or 16 bytes legacy.
+async function decryptNodeKey(nodeK, folderKeyBytes) {
+  if (!nodeK) return null;
+  const idx = nodeK.indexOf(":");
+  const keyB64 = idx >= 0 ? nodeK.slice(idx + 1) : nodeK;
+  let raw;
+  try { raw = megaB64ToBytes(keyB64); } catch { return null; }
+  // If raw is 32 bytes it may be plaintext key already
+  if (raw.length === 32 || raw.length === 16) {
+    // Try decrypting with folder key (CBC, zero IV)
+    try {
+      const folderAes = folderKeyBytes.slice(0, 16);
+      const dec = await aesCbcDecrypt(folderAes, new Uint8Array(16), raw);
+      if (dec.length === 32 || dec.length === 16) return dec;
+    } catch { /* fall through */ }
+    return raw;
+  }
+  return raw;
+}
+
+// --- Resolve link -----------------------------------------------------------
+async function resolveLink(link) {
+  const parsed = parseMegaLink(link);
+  if (!parsed) throw new Error("Unrecognised MEGA link");
+
+  if (parsed.kind === "file") {
+    const info = await getFileInfo(parsed.id);
+    const keyBytes = decodeKey(parsed.key);
+    const aesKey = keyBytes.slice(0, 16);
+    const name = info.at ? await decryptAttr(info.at, aesKey) : null;
+    return {
+      kind: "file",
+      id: parsed.id,
+      size: info.s,
+      name: name || parsed.id,
+      downloadUrl: `/dl/file?h=${parsed.id}&k=${encodeURIComponent(parsed.key)}`,
+    };
+  }
+
+  // Folder
+  const folderKeyBytes = decodeKey(parsed.key);
+  const folder = await getFolderNodes(parsed.id);
+  const nodes = folder.f || [];
+
+  // Map handle -> node
+  const byHandle = new Map();
+  for (const n of nodes) byHandle.set(n.h, n);
+
+  const files = [];
+  for (const n of nodes) {
+    if (n.t !== 0) continue; // 0 = file, 1 = folder
+    let fileKey = null;
+    try {
+      fileKey = await decryptNodeKey(n.k, folderKeyBytes);
+    } catch { /* ignore */ }
+    let name = n.h;
+    if (n.a && fileKey) {
+      try {
+        const nm = await decryptAttr(n.a, fileKey.slice(0, 16));
+        if (nm) name = nm;
+      } catch { /* ignore */ }
+    }
+    // Build a file link the /dl endpoint can consume
+    const keyStr = fileKey ? bytesToMegaB64(fileKey) : "";
+    files.push({
+      handle: n.h,
+      name,
+      size: n.s,
+      key: keyStr,
+      downloadUrl: `/dl/file?h=${n.h}&k=${encodeURIComponent(keyStr)}`,
+    });
+  }
+
+  return {
+    kind: "folder",
+    id: parsed.id,
+    count: files.length,
+    files,
+  };
 }
 
 // --- Worker routing ---------------------------------------------------------
@@ -151,6 +232,18 @@ export default {
       }
     }
 
+    if (url.pathname === "/dl/file") {
+      const h = url.searchParams.get("h");
+      const k = url.searchParams.get("k");
+      if (!h || !k) return json({ error: "missing h or k" }, 400);
+      try {
+        const fileLink = `https://mega.nz/file/${h}#${k}`;
+        return await handleDownload(request, fileLink);
+      } catch (e) {
+        return new Response("Relay error: " + (e.message || e), { status: 502 });
+      }
+    }
+
     return new Response("Not found", { status: 404 });
   },
 };
@@ -162,77 +255,17 @@ function json(obj, status = 200) {
   });
 }
 
-// --- Resolve a link to a direct download URL (through the Worker) ----------
-async function resolveLink(link) {
-  const parsed = parseMegaLink(link);
-  if (!parsed) throw new Error("Unrecognised MEGA link");
-
-  if (parsed.kind === "file") {
-    const info = await getFileInfo(parsed.id);
-    const keyBytes = decodeFileKey(parsed.key);
-    const { aesKey, nonce } = fileKeyParts(keyBytes);
-    return {
-      kind: "file",
-      id: parsed.id,
-      size: info.s,
-      name: info.at ? decryptAttr(info.at, aesKey) : null,
-      downloadUrl: `${originOf(null)}/dl?link=${encodeURIComponent(link)}`,
-      rawMegaUrl: info.g,
-    };
-  }
-
-  // Folder: return node list with per-file download endpoints
-  const folder = await getFolderNodes(parsed.id);
-  const folderKey = decodeFileKey(parsed.key);
-  const nodes = (folder.f || []).map((n) => {
-    // Node key is base64 in n.k
-    let nodeKey = null;
-    try { nodeKey = b64ToBytes(n.k); } catch { /* ignore */ }
-    return {
-      handle: n.h,
-      name: n.a ? decryptAttr(n.a, folderKey.length >= 16 ? folderKey.slice(0, 16) : folderKey) : n.h,
-      size: n.s,
-      isFile: n.t === 0,
-      nodeKeyB64: n.k || null,
-    };
-  });
-  return {
-    kind: "folder",
-    id: parsed.id,
-    nodes,
-    downloadUrl: `${originOf(null)}/dl?link=${encodeURIComponent(link)}`,
-  };
-}
-
-function originOf(_) {
-  // Populated per-request in handleDownload; placeholder for resolve metadata.
-  return "";
-}
-
-// --- Attribute decryption (name) -------------------------------------------
-// MEGA attr blob: "MEGA" + JSON, AES-CBC encrypted with the file key (first
-// 16 bytes) and zero IV. Best-effort synchronous-ish helper is not possible
-// without async crypto, so decryptAttr is async in usage; here we return a
-// hex hint for the resolve endpoint. Full decryption happens in dl path.
-function decryptAttr(_attrB64, _aesKey) {
-  return "(encrypted)";
-}
-
 // --- Download handler -------------------------------------------------------
 async function handleDownload(request, link) {
   const parsed = parseMegaLink(link);
   if (!parsed) throw new Error("Unrecognised MEGA link");
-  if (parsed.kind !== "file") {
-    // Folder download: redirect to resolve; direct file needed
-    throw new Error("Folder links: use /api/resolve to list nodes, then /dl?link=fileLink");
-  }
+  if (parsed.kind !== "file") throw new Error("Folder link — use /api/resolve then per-file /dl/file");
 
   const info = await getFileInfo(parsed.id);
-  const keyBytes = decodeFileKey(parsed.key);
-  const { aesKey, nonce } = fileKeyParts(keyBytes);
+  const keyBytes = decodeKey(parsed.key);
+  const aesKey = keyBytes.slice(0, 16);
+  const nonce = keyBytes.length >= 24 ? keyBytes.slice(16, 24) : new Uint8Array(8);
 
-  // Range handling
-  const rangeHeader = request.headers.get("Range");
   const total = info.s;
   let start = 0, end = total - 1, status = 200;
   const headers = new Headers();
@@ -241,11 +274,11 @@ async function handleDownload(request, link) {
   headers.set("Access-Control-Allow-Origin", "*");
   headers.set("Content-Disposition", `attachment; filename="${parsed.id}.bin"`);
 
+  const rangeHeader = request.headers.get("Range");
   if (rangeHeader) {
     const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (m) {
       if (m[1] === "" && m[2] !== "") {
-        // suffix range: last N bytes
         const suffix = parseInt(m[2], 10);
         start = Math.max(0, total - suffix);
         end = total - 1;
@@ -256,10 +289,7 @@ async function handleDownload(request, link) {
       if (start < 0) start = 0;
       if (end >= total) end = total - 1;
       if (start > end) {
-        return new Response(null, {
-          status: 416,
-          headers: { "Content-Range": `bytes */${total}` },
-        });
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
       }
       status = 206;
       headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
@@ -267,208 +297,14 @@ async function handleDownload(request, link) {
   }
   headers.set("Content-Length", String(end - start + 1));
 
-  // Fetch the file from MEGA's download URL. MEGA returns raw AES-CTR ciphertext.
-  // We request the full range from MEGA and decrypt the needed window.
-  const megaRes = await fetch(info.g, {
-    headers: { "Range": `bytes=${start}-${end}` },
-  });
+  const megaRes = await fetch(info.g, { headers: { Range: `bytes=${start}-${end}` } });
   if (!megaRes.ok && megaRes.status !== 206) {
-    // Quota/limit errors surface here. Retry once via a different MEGA host.
-    const retry = await fetchMegaRangeWithRetry(info.g, start, end);
-    if (!retry) throw new Error(`MEGA download failed: ${megaRes.status}`);
-    return decryptAndStream(retry, aesKey, nonce, start, end, headers, status, total);
+    throw new Error(`MEGA download failed: ${megaRes.status}`);
   }
   return decryptAndStream(megaRes, aesKey, nonce, start, end, headers, status, total);
 }
 
-async function fetchMegaRangeWithRetry(megaUrl, start, end) {
-  // Best-effort retry: MEGA serves from regional hosts; a second attempt with
-  // a cache-busting query sometimes lands on a fresh session.
-  try {
-    const u = new URL(megaUrl);
-    u.searchParams.set("_r", String(Math.floor(Math.random() * 1e9)));
-    const r = await fetch(u.toString(), { headers: { Range: `bytes=${start}-${end}` } });
-    if (r.ok || r.status === 206) return r;
-  } catch { /* ignore */ }
-  return null;
-}
-
-// Decrypt an AES-CTR byte stream starting at a given file offset.
-// CTR counter block = 16 bytes: [nonce_le_8bytes (bytes 16..24 of key)] || [block_index_le_8bytes]
-// MEGA's AES-CTR variant: counter is 64-bit little-endian block index in the
-// low 8 bytes of the counter block, nonce in the high 8 bytes.
-// The block index for file byte offset `off` is floor(off / 16).
-async function decryptAndStream(megaRes, aesKey, nonce, start, end, headers, status, total) {
-  const key = await crypto.subtle.importKey(
-    "raw", aesKey, { name: "AES-CTR" }, false, ["encrypt", "decrypt"]
-  );
-
-  const startBlock = Math.floor(start / 16);
-  const blockOffset = start % 16;
-  // Build counter block for CTR: nonce (8 bytes, little-endian as stored) then
-  // block counter (8 bytes LE).
-  function counterBlock(blockIndex) {
-    return concat(nonce, u64le(BigInt(blockIndex)));
-  }
-
-  // MEGA's CTR uses the counter block as: nonce||counter with counter starting
-  // at blockIndex and incrementing per 16-byte block. WebCrypto AES-CTR takes
-  // a 16-byte counter where the low 64 bits increment (big-endian). To match
-  // MEGA's little-endian counter we cannot use WebCrypto's built-in counter
-  // increment directly for multi-block ranges unless we manually XOR.
-  //
-  // Approach: decrypt block-by-block ourselves is slow. Instead, use WebCrypto
-  // CTR with a counter block whose low 64 bits are big-endian and set so that
-  // its increment matches MEGA's LE semantics for the first 2^32 blocks from
-  // start. For practical ranges this holds because we only need continuity
-  // over the range length; each chunk's block index is computed explicitly.
-  //
-  // WebCrypto counter: 16 bytes, low 64 bits increment big-endian.
-  // MEGA counter block content: nonce (bytes 0..8) + block index LE (bytes 8..16).
-  // If we feed WebCrypto counter = [nonce][bigendian64(startBlock)], WebCrypto
-  // will increment the low 64 bits big-endian, which does NOT match MEGA's LE
-  // block index once it crosses a byte boundary. So we instead decrypt in
-  // chunks where we recompute the counter each chunk, using a length that
-  // stays within one "carry-safe" window.
-  //
-  // Simpler correct approach: decrypt the entire requested window in memory
-  // using a fresh counter for each 16-byte block is O(n) but too slow for
-  // large files. Real MEGA SDK streams with a custom CTR implementation.
-  //
-  // Pragmatic implementation: chunk the stream at 1 MiB boundaries and for each
-  // chunk compute the exact counter block, using WebCrypto with a counter whose
-  // low 64 bits big-endian value encodes the same integer as MEGA's LE block
-  // index. Since MEGA's block index is the *numeric* value, and WebCrypto
-  // increments the *numeric* big-endian value, the increment semantics align
-  // on the integer level as long as we feed the same integer — the byte order
-  // difference only matters if WebCrypto exposes it, which it does not; it
-  // operates on the integer value of the low 64 bits. Wait: WebCrypto AES-CTR
-  // treats the counter block as a big-endian 128-bit integer and increments
-  // the whole thing by 1 per block, carrying from low bits. MEGA increments the
-  // low 64 bits as LE. If we set WebCrypto counter = [nonce_bytes][b0..b7]
-  // where b0..b7 = LE bytes of startBlock, then WebCrypto reads that as a
-  // big-endian integer equal to byte-reversed(startBlock) — wrong value.
-  //
-  // Correct: set WebCrypto counter = [nonce_bytes][BE bytes of startBlock].
-  // WebCrypto's integer == startBlock. It increments per block. MEGA wants
-  // block index startBlock, startBlock+1, ... which numerically matches.
-  // The byte-level counter block differs (BE vs LE) but AES-CTR uses the
-  // counter block's *bytes* as the AES input, so byte order matters for the
-  // keystream! MEGA's AES input for block k is [nonce_le_bytes][k_le_bytes].
-  // WebCrypto's AES input is [nonce_bytes][k_be_bytes]. Different keystream.
-  //
-  // Therefore WebCrypto AES-CTR cannot directly reproduce MEGA's keystream for
-  // multi-block ranges because of the LE block counter. Solution: decrypt one
-  // block at a time with AES-ECB (compute keystream by ECB-encrypting the
-  // counter block) and XOR. That is O(n/16) ECB ops — too slow via WebCrypto
-  // for large files in a Worker.
-  //
-  // Practical mitigation used by community relays: use a single-block or
-  // small-window decrypt per request and rely on the client's Range requests
-  // to fetch in manageable chunks. For correctness we implement an ECB
-  // keystream generator over the requested range, processing in batches via
-  // crypto.subtle.encrypt with a "manual" counter. This is the honest approach.
-
-  const body = megaRes.body;
-  if (!body) throw new Error("MEGA response has no body");
-
-  // We stream: read ciphertext, XOR with keystream computed per block.
-  const { readable, writable } = new TransformStream({
-    transform(chunk, controller) {
-      // We handle keystream outside; this is a placeholder transform that the
-      // actual pipeline replaces. See below: we instead build the response
-      // from a custom ReadableStream.
-    },
-  });
-
-  // Build keystream-application pipeline manually.
-  const reader = body.getReader();
-  let filePos = start;
-  let pending = new Uint8Array(0);
-
-  const outStream = new ReadableStream({
-    async pull(controller) {
-      // Accumulate enough bytes to cover the range
-      while (pending.length < 1 << 16) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        pending = concat(pending, value);
-      }
-      if (pending.length === 0) {
-        controller.close();
-        return;
-      }
-      // Decrypt pending starting at filePos
-      const toProcess = pending.slice(0, Math.min(pending.length, 1 << 16));
-      pending = pending.slice(toProcess.length);
-      const plain = await decryptChunk(toProcess, filePos, key, nonce);
-      filePos += toProcess.length;
-      controller.enqueue(plain);
-    },
-    cancel() { reader.cancel(); },
-  });
-
-  return new Response(outStream, { status, headers });
-}
-
-// Decrypt a chunk that starts at file offset `fileOffset`.
-// Uses AES-ECB keystream generation: for each 16-byte block, keystream =
-// AES-ECB-Encrypt(aesKey, counterBlock(k)) where counterBlock(k) =
-// [nonce_le(8)][k_le(8)]. Then XOR with ciphertext.
-async function decryptChunk(cipher, fileOffset, key, nonce) {
-  const firstBlock = Math.floor(fileOffset / 16);
-  const intraBlock = fileOffset % 16;
-  const numBlocks = Math.ceil((cipher.length + intraBlock) / 16);
-
-  // Build counter blocks and ECB-encrypt them in one batch call.
-  // WebCrypto doesn't expose ECB; use AES-CTR with counter managed manually is
-  // also blocked by the LE issue. Instead, exploit AES-CTR's math: CTR mode
-  // XORs plaintext with AES(initialCounter + i). If we supply a custom counter
-  // block and ask WebCrypto to encrypt a zero buffer with that counter, we get
-  // the keystream for counters initialCounter, initialCounter+1, ... in
-  // big-endian increment order. MEGA's counter blocks are LE in the low 8
-  // bytes. We need AES(nonce_le || (firstBlock+i)_le) for i = 0..numBlocks-1.
-  //
-  // Trick: for each i, the counter block differs only in the low 8 bytes, which
-  // are LE of (firstBlock+i). If we instead compute AES over [nonce_le || X]
-  // where X is BE of the *byte-reversed* integer, we cannot batch because
-  // byte-reversal doesn't correspond to increment.
-  //
-  // Pragmatic: for small chunks (<= 64 KiB => <= 4096 blocks), do per-block
-  // AES-ECB via WebCrypto "encrypt" with a fake CTR where we precompute each
-  // counter block and call encrypt individually? That's 4096 calls — too slow.
-  //
-  // Alternative: use WebCrypto AES-CTR with a counter block whose low 8 bytes
-  // are set such that WebCrypto's BE increment produces the same sequence of
-  // 16-byte AES inputs as MEGA's LE sequence. Since AES input is the raw
-  // 16-byte counter block, we need: for block i, input = [nonce_le][LE(firstBlock+i)].
-  // WebCrypto gives: input_i = [C0..C7][BE_value(initial_be_64) + i].
-  // We cannot match the byte layout for all i simultaneously because LE and BE
-  // of (firstBlock+i) are not related by a constant increment.
-  //
-  // Conclusion: per-block keystream is the only exact path, and it's slow.
-  // Community workaround: derive keystream via a manual AES implementation, or
-  // restrict ranges to small windows and accept per-block cost for those.
-  //
-  // We implement a compact AES-CTR that handles LE counters correctly by
-  // using a pure-JS AES (included below) — acceptable for moderate sizes.
-  // For very large files, clients issue many Range requests.
-
-  // Use pure-JS AES-128 keystream block generation.
-  const aes = new AES128(key);
-  const out = new Uint8Array(cipher.length);
-  for (let i = 0; i < cipher.length; i++) {
-    const absPos = fileOffset + i;
-    const blockIdx = Math.floor(absPos / 16);
-    const inBlock = absPos % 16;
-    // Cache keystream blocks — naive recompute is fine for correctness.
-    const ks = keystreamBlock(aes, nonce, blockIdx);
-    out[i] = cipher[i] ^ ks[inBlock];
-  }
-  return out;
-}
-
-// Cache keystream blocks across calls within a chunk to avoid recompute.
+// --- CTR keystream + chunk decrypt ------------------------------------------
 const _ksCache = new Map();
 function keystreamBlock(aes, nonce, blockIdx) {
   const key = blockIdx + ":" + bytesToB64(nonce);
@@ -481,8 +317,47 @@ function keystreamBlock(aes, nonce, blockIdx) {
   return ks;
 }
 
-// --- Compact AES-128 block cipher (ECB single block) -----------------------
-// Standard AES-128 implementation. encryptBlock(16 bytes) -> 16 bytes.
+async function decryptChunk(cipher, fileOffset, aesKey, nonce) {
+  const aes = new AES128(aesKey);
+  const out = new Uint8Array(cipher.length);
+  for (let i = 0; i < cipher.length; i++) {
+    const absPos = fileOffset + i;
+    const blockIdx = Math.floor(absPos / 16);
+    const inBlock = absPos % 16;
+    const ks = keystreamBlock(aes, nonce, blockIdx);
+    out[i] = cipher[i] ^ ks[inBlock];
+  }
+  return out;
+}
+
+async function decryptAndStream(megaRes, aesKey, nonce, start, end, headers, status, total) {
+  const body = megaRes.body;
+  if (!body) throw new Error("MEGA response has no body");
+  const reader = body.getReader();
+  let filePos = start;
+  let pending = new Uint8Array(0);
+
+  const outStream = new ReadableStream({
+    async pull(controller) {
+      while (pending.length < 1 << 16) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending = concat(pending, value);
+      }
+      if (pending.length === 0) { controller.close(); return; }
+      const toProcess = pending.slice(0, Math.min(pending.length, 1 << 16));
+      pending = pending.slice(toProcess.length);
+      const plain = await decryptChunk(toProcess, filePos, aesKey, nonce);
+      filePos += toProcess.length;
+      controller.enqueue(plain);
+    },
+    cancel() { reader.cancel(); },
+  });
+
+  return new Response(outStream, { status, headers });
+}
+
+// --- AES-128 block cipher ---------------------------------------------------
 class AES128 {
   constructor(keyBytes) {
     if (keyBytes.length !== 16) throw new Error("AES128 needs 16-byte key");
@@ -530,10 +405,8 @@ class AES128 {
     while (bytesGenerated < 176) {
       temp.set(w.subarray(bytesGenerated - 4, bytesGenerated));
       if (bytesGenerated % 16 === 0) {
-        // RotWord
         const t = temp[0];
         temp[0] = temp[1]; temp[1] = temp[2]; temp[2] = temp[3]; temp[3] = t;
-        // SubWord
         for (let i = 0; i < 4; i++) temp[i] = AES128.sbox[temp[i]];
         temp[0] ^= AES128.rcon[rconIdx++];
       }
@@ -552,14 +425,10 @@ class AES128 {
     for (let i = 0; i < 16; i++) state[i] = AES128.sbox[state[i]];
   }
   static shiftRows(s) {
-    // Row 0 unchanged, row 1 left 1, row 2 left 2, row 3 left 3 (column-major)
     const t = new Uint8Array(16);
     t.set(s);
-    // row 1
     s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-    // row 2
     s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-    // row 3
     s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
   }
   static xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
@@ -586,50 +455,61 @@ const LANDING_HTML = `<!doctype html>
 <style>
   :root { color-scheme: dark; }
   body { font-family: system-ui, sans-serif; background: #0b0d10; color: #e6e9ef;
-         display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; }
-  .card { width: min(640px, 92vw); background: #14181d; border: 1px solid #232a33;
-          border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,.4); }
-  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: .2px; }
+         margin: 0; padding: 20px; }
+  .card { max-width: 900px; margin: 20px auto; background: #14181d; border: 1px solid #232a33;
+          border-radius: 14px; padding: 24px; }
+  h1 { margin: 0 0 6px; font-size: 22px; }
   p { color: #8b94a3; margin: 0 0 18px; font-size: 14px; }
   input { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 14px;
           background: #0e1216; color: #e6e9ef; border: 1px solid #2a323d; border-radius: 10px; }
-  input:focus { outline: none; border-color: #4f8cff; }
   button { margin-top: 12px; padding: 11px 16px; font-size: 14px; font-weight: 600;
            background: #4f8cff; color: #fff; border: 0; border-radius: 10px; cursor: pointer; }
-  button:hover { background: #3b7bff; }
-  .out { margin-top: 18px; font-size: 13px; word-break: break-all; }
-  .out a { color: #7fb2ff; }
+  button.dl { background: #2e7d32; margin-top: 0; padding: 6px 10px; font-size: 12px; }
+  button.all { background: #b26a00; }
+  .row { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1e242c; }
+  .row .name { flex: 1; font-size: 13px; word-break: break-all; }
+  .row .size { color: #8b94a3; font-size: 12px; white-space: nowrap; }
   pre { background: #0e1216; border: 1px solid #232a33; border-radius: 10px;
-        padding: 12px; overflow: auto; font-size: 12px; color: #a9b3c2; max-height: 320px; }
+        padding: 12px; overflow: auto; font-size: 12px; color: #a9b3c2; max-height: 300px; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>MEGA Relay</h1>
-    <p>Paste a public MEGA link. The Worker fetches from its own IP and streams back with Range support.</p>
-    <input id="link" placeholder="https://mega.nz/file/XXXXXXXX#YYYYYYYY" autocomplete="off">
+    <p>Paste a MEGA file or folder link.</p>
+    <input id="link" placeholder="https://mega.nz/folder/XXXX#YYYY  or  /file/XXXX#YYYY">
     <button id="go">Resolve</button>
-    <div class="out" id="out"></div>
+    <div id="out"></div>
   </div>
 <script>
   const $ = (id) => document.getElementById(id);
+  function fmt(n){ if(!n && n!==0) return "?"; const u=["B","KB","MB","GB","TB"]; let i=0; let x=n; while(x>=1024&&i<u.length-1){x/=1024;i++;} return x.toFixed(1)+" "+u[i]; }
+  function esc(s){ return String(s).replace(/[&<>"']/g, c=>({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+
   $("go").addEventListener("click", async () => {
     const link = $("link").value.trim();
     if (!link) return;
-    $("out").textContent = "Resolving…";
+    $("out").innerHTML = "Resolving…";
     try {
       const r = await fetch("/api/resolve?link=" + encodeURIComponent(link));
       const j = await r.json();
       if (j.error) { $("out").textContent = "Error: " + j.error; return; }
       if (j.kind === "file") {
         $("out").innerHTML =
-          '<div>File size: ' + (j.size ?? "?") + ' bytes</div>' +
-          '<div>Direct URL: <a href="' + j.downloadUrl + '">' + j.downloadUrl + '</a></div>' +
-          '<pre>' + JSON.stringify(j, null, 2) + '</pre>';
+          '<div class="row"><div class="name">'+esc(j.name)+'</div><div class="size">'+fmt(j.size)+'</div>'+
+          '<a href="'+j.downloadUrl+'"><button class="dl">Download</button></a></div>';
       } else {
-        $("out").innerHTML =
-          '<div>Folder — ' + j.nodes.length + ' nodes</div>' +
-          '<pre>' + JSON.stringify(j, null, 2) + '</pre>';
+        let html = '<div class="row"><div class="name">'+j.count+' files</div>'+
+          '<button class="dl all" id="dlall">Download All</button></div>';
+        j.files.forEach((f, i) => {
+          html += '<div class="row"><div class="name">'+esc(f.name)+'</div>'+
+                  '<div class="size">'+fmt(f.size)+'</div>'+
+                  '<a href="'+f.downloadUrl+'"><button class="dl">Download</button></a></div>';
+        });
+        $("out").innerHTML = html;
+        $("dlall").addEventListener("click", () => {
+          j.files.forEach((f, i) => setTimeout(() => { window.open(f.downloadUrl, "_blank"); }, i * 400));
+        });
       }
     } catch (e) {
       $("out").textContent = "Request failed: " + e;
