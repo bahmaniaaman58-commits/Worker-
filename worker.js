@@ -1,7 +1,12 @@
-// MEGA.nz relay Worker — recursive folder tree + file download
+// MEGA.nz relay Worker — recursive folder tree + file download + diagnostics
 // Cloudflare Workers (ES modules)
 
-const MEGA_API = "https://g.api.mega.co.nz/cs";
+const MEGA_HOSTS = [
+  "https://g.api.mega.co.nz/cs",
+  "https://eu.api.mega.co.nz/cs",
+  "https://us.api.mega.co.nz/cs",
+  "https://w.api.mega.co.nz/cs",
+];
 const MAX_FILES = 5000;
 
 // --- base64 helpers ---------------------------------------------------------
@@ -80,7 +85,7 @@ async function decryptAttr(attrB64, aesKey) {
   }
 }
 
-// --- decrypt node key (k field: "handle:base64") ---------------------------
+// --- decrypt node key -------------------------------------------------------
 async function decryptNodeKey(nodeK, parentKeyBytes) {
   if (!nodeK) return null;
   const idx = nodeK.indexOf(":");
@@ -88,67 +93,90 @@ async function decryptNodeKey(nodeK, parentKeyBytes) {
   let raw;
   try { raw = megaB64ToBytes(keyB64); } catch { return null; }
   if (raw.length === 0) return null;
-  // Try AES-CBC decrypt with parent key
   try {
     const dec = await aesCbcDecrypt(parentKeyBytes.slice(0, 16), raw);
     if (dec.length >= 16) return dec;
   } catch { /* fall through */ }
-  // Maybe raw is already plaintext key (some older shares)
   if (raw.length >= 16 && raw.length <= 32) return raw;
   return null;
 }
 
-// --- MEGA API ---------------------------------------------------------------
-async function apiRequest(body) {
-  const res = await fetch(`${MEGA_API}?id=0`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`MEGA API HTTP ${res.status}`);
-  const text = await res.text();
-  const clean = text.replace(/^\)\]\}'/, "");
-  return JSON.parse(clean);
+// --- MEGA API with host rotation + diagnostics ------------------------------
+async function apiRequest(body, diag) {
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Referer": "https://mega.nz/",
+    "Origin": "https://mega.nz",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+  };
+  let lastErr = null;
+  for (const host of MEGA_HOSTS) {
+    try {
+      const res = await fetch(`${host}?id=0`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      const clean = text.replace(/^\)\]\}'/, "");
+      let parsed;
+      try { parsed = JSON.parse(clean); }
+      catch { lastErr = { host, status: res.status, rawText: text.slice(0, 500) }; continue; }
+      // Check for MEGA error in first element
+      const first = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (diag) {
+        diag.attempts = diag.attempts || [];
+        diag.attempts.push({ host, status: res.status, first });
+      }
+      if (first && first.e !== undefined && first.e !== 0) {
+        lastErr = { host, status: res.status, first };
+        continue;
+      }
+      return parsed;
+    } catch (e) {
+      lastErr = { host, error: String(e) };
+    }
+  }
+  throw new Error("All MEGA hosts failed: " + JSON.stringify(lastErr));
 }
 
-async function getFileInfo(handle) {
-  const r = await apiRequest([{ a: "g", p: handle }]);
+async function getFileInfo(handle, diag) {
+  const r = await apiRequest([{ a: "g", p: handle }], diag);
   const info = r[0];
   if (!info || info.e) throw new Error("MEGA g error: " + JSON.stringify(info));
   return info;
 }
 
-async function getFolderNodes(handle) {
-  // Try n first (correct per MEGA API), then p fallback
-  let lastErr = null;
+async function getFolderNodes(handle, diag) {
+  const attempts = [];
+  // Try n param first (documented), then p
   for (const param of ["n", "p"]) {
     try {
       const body = [{ a: "f", c: 1, r: 1, [param]: handle }];
-      const r = await apiRequest(body);
+      const r = await apiRequest(body, diag);
       const info = r[0];
-      if (info && !info.e && Array.isArray(info.f) && info.f.length > 0) {
-        return info;
-      }
+      attempts.push({ param, info });
       if (info && !info.e && Array.isArray(info.f)) {
-        // empty but valid — keep trying other param
-        lastErr = info;
-        continue;
+        return { info, attempts };
       }
-      lastErr = info;
     } catch (e) {
-      lastErr = { e: String(e) };
+      attempts.push({ param, error: String(e) });
     }
   }
-  // Return whatever we got (may be empty)
-  return lastErr || { f: [] };
+  return { info: null, attempts };
 }
 
 // --- recursive folder tree resolution --------------------------------------
-async function resolveFolder(folderHandle, rootKeyBytes) {
-  const folder = await getFolderNodes(folderHandle);
-  const nodes = folder.f || [];
+async function resolveFolder(folderHandle, rootKeyBytes, diag) {
+  const { info, attempts } = await getFolderNodes(folderHandle, diag);
+  diag.folderAttempts = attempts;
+  if (!info) {
+    return { files: [], rawCount: 0, rootNodes: 0, childrenKeys: [], apiError: true };
+  }
+  const nodes = info.f || [];
 
-  // Build children map: parent handle -> [nodes]
   const childrenMap = new Map();
   for (const n of nodes) {
     const p = n.p || "";
@@ -156,11 +184,8 @@ async function resolveFolder(folderHandle, rootKeyBytes) {
     childrenMap.get(p).push(n);
   }
 
-  // Determine root nodes: those whose parent is folderHandle OR (if folderHandle
-  // not referenced) nodes with no known parent.
   let rootNodes = childrenMap.get(folderHandle) || [];
   if (rootNodes.length === 0) {
-    // Fallback: find nodes whose parent handle is not in the node set
     const handles = new Set(nodes.map(n => n.h));
     rootNodes = nodes.filter(n => !n.p || !handles.has(n.p));
   }
@@ -170,16 +195,13 @@ async function resolveFolder(folderHandle, rootKeyBytes) {
     for (const n of nodeList) {
       if (files.length >= MAX_FILES) return;
       let nodeKey = null;
-      try {
-        nodeKey = await decryptNodeKey(n.k, parentKey);
-      } catch { /* ignore */ }
+      try { nodeKey = await decryptNodeKey(n.k, parentKey); } catch { /* ignore */ }
       let name = n.h;
       if (n.a && nodeKey) {
         const nm = await decryptAttr(n.a, nodeKey);
         if (nm) name = nm;
       }
       if (n.t === 0) {
-        // file
         const keyStr = nodeKey ? bytesToMegaB64(nodeKey) : "";
         files.push({
           handle: n.h,
@@ -190,7 +212,6 @@ async function resolveFolder(folderHandle, rootKeyBytes) {
           downloadUrl: `/dl/file?h=${n.h}&k=${encodeURIComponent(keyStr)}`,
         });
       } else if (n.t === 1 || n.t === 2) {
-        // folder — recurse
         const subKey = nodeKey || parentKey;
         const subChildren = childrenMap.get(n.h) || [];
         await walk(subChildren, subKey, pathPrefix ? `${pathPrefix}/${name}` : name);
@@ -206,9 +227,10 @@ async function resolveFolder(folderHandle, rootKeyBytes) {
 async function resolveLink(link) {
   const parsed = parseMegaLink(link);
   if (!parsed) throw new Error("Unrecognised MEGA link");
+  const diag = {};
 
   if (parsed.kind === "file") {
-    const info = await getFileInfo(parsed.id);
+    const info = await getFileInfo(parsed.id, diag);
     const keyBytes = decodeKey(parsed.key);
     const name = info.at ? await decryptAttr(info.at, keyBytes) : null;
     return {
@@ -221,7 +243,7 @@ async function resolveLink(link) {
   }
 
   const rootKeyBytes = decodeKey(parsed.key);
-  const result = await resolveFolder(parsed.id, rootKeyBytes);
+  const result = await resolveFolder(parsed.id, rootKeyBytes, diag);
   return {
     kind: "folder",
     id: parsed.id,
@@ -230,6 +252,8 @@ async function resolveLink(link) {
       apiNodesReturned: result.rawCount,
       rootNodesFound: result.rootNodes,
       uniqueParents: result.childrenKeys.slice(0, 10),
+      folderAttempts: diag.folderAttempts,
+      apiAttempts: diag.attempts,
     },
     files: result.files,
   };
@@ -241,51 +265,39 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/" || url.pathname === "") {
-      return new Response(LANDING_HTML, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
-      });
+      return new Response(LANDING_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     }
 
     if (url.pathname === "/api/resolve") {
       const link = url.searchParams.get("link");
       if (!link) return json({ error: "missing link" }, 400);
-      try {
-        return json(await resolveLink(link));
-      } catch (e) {
-        return json({ error: String(e.message || e) }, 500);
-      }
+      try { return json(await resolveLink(link)); }
+      catch (e) { return json({ error: String(e.message || e) }, 500); }
     }
 
     if (url.pathname === "/api/debugfolder") {
       const handle = url.searchParams.get("h");
       if (!handle) return json({ error: "missing h" }, 400);
       try {
-        const r = await getFolderNodes(handle);
-        return json(r);
-      } catch (e) {
-        return json({ error: String(e.message || e) }, 500);
-      }
+        const diag = {};
+        const r = await getFolderNodes(handle, diag);
+        return json({ handle, attempts: r.attempts, diag });
+      } catch (e) { return json({ error: String(e.message || e) }, 500); }
     }
 
     if (url.pathname === "/dl/file") {
       const h = url.searchParams.get("h");
       const k = url.searchParams.get("k");
       if (!h || !k) return json({ error: "missing h or k" }, 400);
-      try {
-        return await handleDownload(request, `https://mega.nz/file/${h}#${k}`);
-      } catch (e) {
-        return new Response("Relay error: " + (e.message || e), { status: 502 });
-      }
+      try { return await handleDownload(request, `https://mega.nz/file/${h}#${k}`); }
+      catch (e) { return new Response("Relay error: " + (e.message || e), { status: 502 }); }
     }
 
     if (url.pathname === "/dl") {
       const link = url.searchParams.get("link");
       if (!link) return json({ error: "missing link" }, 400);
-      try {
-        return await handleDownload(request, link);
-      } catch (e) {
-        return new Response("Relay error: " + (e.message || e), { status: 502 });
-      }
+      try { return await handleDownload(request, link); }
+      catch (e) { return new Response("Relay error: " + (e.message || e), { status: 502 }); }
     }
 
     return new Response("Not found", { status: 404 });
@@ -294,8 +306,7 @@ export default {
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj, null, 2), {
-    status,
-    headers: { "Content-Type": "application/json" },
+    status, headers: { "Content-Type": "application/json" },
   });
 }
 
@@ -304,12 +315,10 @@ async function handleDownload(request, link) {
   const parsed = parseMegaLink(link);
   if (!parsed) throw new Error("Unrecognised MEGA link");
   if (parsed.kind !== "file") throw new Error("Folder link — resolve first");
-
   const info = await getFileInfo(parsed.id);
   const keyBytes = decodeKey(parsed.key);
   const aesKey = keyBytes.slice(0, 16);
   const nonce = keyBytes.length >= 24 ? keyBytes.slice(16, 24) : new Uint8Array(8);
-
   const total = info.s;
   let start = 0, end = total - 1, status = 200;
   const headers = new Headers();
@@ -317,34 +326,27 @@ async function handleDownload(request, link) {
   headers.set("Accept-Ranges", "bytes");
   headers.set("Access-Control-Allow-Origin", "*");
   headers.set("Content-Disposition", `attachment; filename="${parsed.id}.bin"`);
-
   const rangeHeader = request.headers.get("Range");
   if (rangeHeader) {
     const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (m) {
       if (m[1] === "" && m[2] !== "") {
         const suffix = parseInt(m[2], 10);
-        start = Math.max(0, total - suffix);
-        end = total - 1;
+        start = Math.max(0, total - suffix); end = total - 1;
       } else {
         start = m[1] ? parseInt(m[1], 10) : 0;
         end = m[2] ? parseInt(m[2], 10) : total - 1;
       }
       if (start < 0) start = 0;
       if (end >= total) end = total - 1;
-      if (start > end) {
-        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
-      }
+      if (start > end) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
       status = 206;
       headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
     }
   }
   headers.set("Content-Length", String(end - start + 1));
-
   const megaRes = await fetch(info.g, { headers: { Range: `bytes=${start}-${end}` } });
-  if (!megaRes.ok && megaRes.status !== 206) {
-    throw new Error(`MEGA download failed: ${megaRes.status}`);
-  }
+  if (!megaRes.ok && megaRes.status !== 206) throw new Error(`MEGA download failed: ${megaRes.status}`);
   return decryptAndStream(megaRes, aesKey, nonce, start, end, headers, status, total);
 }
 
@@ -407,13 +409,10 @@ class AES128 {
     const state = new Uint8Array(block);
     AES128.addRoundKey(state, this.roundKeys, 0);
     for (let round = 1; round < 10; round++) {
-      AES128.subBytes(state);
-      AES128.shiftRows(state);
-      AES128.mixColumns(state);
+      AES128.subBytes(state); AES128.shiftRows(state); AES128.mixColumns(state);
       AES128.addRoundKey(state, this.roundKeys, round);
     }
-    AES128.subBytes(state);
-    AES128.shiftRows(state);
+    AES128.subBytes(state); AES128.shiftRows(state);
     AES128.addRoundKey(state, this.roundKeys, 10);
     return state;
   }
@@ -445,15 +444,11 @@ class AES128 {
     while (bytesGenerated < 176) {
       temp.set(w.subarray(bytesGenerated - 4, bytesGenerated));
       if (bytesGenerated % 16 === 0) {
-        const t = temp[0];
-        temp[0] = temp[1]; temp[1] = temp[2]; temp[2] = temp[3]; temp[3] = t;
+        const t = temp[0]; temp[0] = temp[1]; temp[1] = temp[2]; temp[2] = temp[3]; temp[3] = t;
         for (let i = 0; i < 4; i++) temp[i] = AES128.sbox[temp[i]];
         temp[0] ^= AES128.rcon[rconIdx++];
       }
-      for (let i = 0; i < 4; i++) {
-        w[bytesGenerated] = w[bytesGenerated - 16] ^ temp[i];
-        bytesGenerated++;
-      }
+      for (let i = 0; i < 4; i++) { w[bytesGenerated] = w[bytesGenerated - 16] ^ temp[i]; bytesGenerated++; }
     }
     return w;
   }
@@ -461,12 +456,9 @@ class AES128 {
     const off = round * 16;
     for (let i = 0; i < 16; i++) state[i] ^= roundKeys[off + i];
   }
-  static subBytes(state) {
-    for (let i = 0; i < 16; i++) state[i] = AES128.sbox[state[i]];
-  }
+  static subBytes(state) { for (let i = 0; i < 16; i++) state[i] = AES128.sbox[state[i]]; }
   static shiftRows(s) {
-    const t = new Uint8Array(16);
-    t.set(s);
+    const t = new Uint8Array(16); t.set(s);
     s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
     s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
     s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
@@ -494,24 +486,19 @@ const LANDING_HTML = `<!doctype html>
 <title>MEGA Relay</title>
 <style>
   :root { color-scheme: dark; }
-  body { font-family: system-ui, sans-serif; background: #0b0d10; color: #e6e9ef;
-         margin: 0; padding: 16px; }
-  .card { max-width: 900px; margin: 16px auto; background: #14181d; border: 1px solid #232a33;
-          border-radius: 14px; padding: 20px; }
+  body { font-family: system-ui, sans-serif; background: #0b0d10; color: #e6e9ef; margin: 0; padding: 16px; }
+  .card { max-width: 900px; margin: 16px auto; background: #14181d; border: 1px solid #232a33; border-radius: 14px; padding: 20px; }
   h1 { margin: 0 0 6px; font-size: 22px; }
   p { color: #8b94a3; margin: 0 0 18px; font-size: 14px; }
-  input { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 14px;
-          background: #0e1216; color: #e6e9ef; border: 1px solid #2a323d; border-radius: 10px; }
-  button { margin-top: 12px; padding: 11px 16px; font-size: 14px; font-weight: 600;
-           background: #4f8cff; color: #fff; border: 0; border-radius: 10px; cursor: pointer; }
+  input { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 14px; background: #0e1216; color: #e6e9ef; border: 1px solid #2a323d; border-radius: 10px; }
+  button { margin-top: 12px; padding: 11px 16px; font-size: 14px; font-weight: 600; background: #4f8cff; color: #fff; border: 0; border-radius: 10px; cursor: pointer; }
   button.dl { background: #2e7d32; margin-top: 0; padding: 6px 10px; font-size: 12px; }
   button.all { background: #b26a00; }
   .row { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1e242c; }
   .row .name { flex: 1; font-size: 12px; word-break: break-all; color: #cfd6e0; }
   .row .size { color: #8b94a3; font-size: 11px; white-space: nowrap; }
   .dbg { margin-top: 12px; font-size: 11px; color: #6e7887; }
-  pre { background: #0e1216; border: 1px solid #232a33; border-radius: 10px;
-        padding: 10px; overflow: auto; font-size: 11px; color: #a9b3c2; max-height: 200px; }
+  pre { background: #0e1216; border: 1px solid #232a33; border-radius: 10px; padding: 10px; overflow: auto; font-size: 11px; color: #a9b3c2; max-height: 260px; }
 </style>
 </head>
 <body>
@@ -526,7 +513,6 @@ const LANDING_HTML = `<!doctype html>
   const $ = (id) => document.getElementById(id);
   function fmt(n){ if(!n && n!==0) return "?"; const u=["B","KB","MB","GB","TB"]; let i=0; let x=n; while(x>=1024&&i<u.length-1){x/=1024;i++;} return x.toFixed(1)+" "+u[i]; }
   function esc(s){ return String(s).replace(/[&<>"']/g, c=>({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
-
   $("go").addEventListener("click", async () => {
     const link = $("link").value.trim();
     if (!link) return;
@@ -536,32 +522,19 @@ const LANDING_HTML = `<!doctype html>
       const j = await r.json();
       if (j.error) { $("out").textContent = "Error: " + j.error; return; }
       if (j.kind === "file") {
-        $("out").innerHTML =
-          '<div class="row"><div class="name">'+esc(j.name)+'</div><div class="size">'+fmt(j.size)+'</div>'+
-          '<a href="'+j.downloadUrl+'"><button class="dl">Download</button></a></div>';
+        $("out").innerHTML = '<div class="row"><div class="name">'+esc(j.name)+'</div><div class="size">'+fmt(j.size)+'</div><a href="'+j.downloadUrl+'"><button class="dl">Download</button></a></div>';
       } else {
-        let html = '<div class="row"><div class="name">'+j.count+' files</div>'+
-          '<button class="dl all" id="dlall">Download All</button></div>';
-        (j.files || []).forEach((f, i) => {
-          html += '<div class="row"><div class="name">'+esc(f.path || f.name)+'</div>'+
-                  '<div class="size">'+fmt(f.size)+'</div>'+
-                  '<a href="'+f.downloadUrl+'"><button class="dl">Download</button></a></div>';
+        let html = '<div class="row"><div class="name">'+j.count+' files</div><button class="dl all" id="dlall">Download All</button></div>';
+        (j.files || []).forEach((f) => {
+          html += '<div class="row"><div class="name">'+esc(f.path || f.name)+'</div><div class="size">'+fmt(f.size)+'</div><a href="'+f.downloadUrl+'"><button class="dl">Download</button></a></div>';
         });
         if (j.debug) {
-          html += '<div class="dbg">debug: apiNodes='+j.debug.apiNodesReturned+
-                  ' roots='+j.debug.rootNodes+'</div>' +
-                  '<pre>'+esc(JSON.stringify(j.debug, null, 2))+'</pre>';
+          html += '<div class="dbg">debug: apiNodes='+j.debug.apiNodesReturned+' roots='+j.debug.rootNodesFound+'</div><pre>'+esc(JSON.stringify(j.debug, null, 2))+'</pre>';
         }
         $("out").innerHTML = html;
-        if ($("dlall")) {
-          $("dlall").addEventListener("click", () => {
-            (j.files || []).forEach((f, i) => setTimeout(() => { window.open(f.downloadUrl, "_blank"); }, i * 400));
-          });
-        }
+        if ($("dlall")) $("dlall").addEventListener("click", () => (j.files || []).forEach((f, i) => setTimeout(() => window.open(f.downloadUrl, "_blank"), i * 400)));
       }
-    } catch (e) {
-      $("out").textContent = "Request failed: " + e;
-    }
+    } catch (e) { $("out").textContent = "Request failed: " + e; }
   });
 </script>
 </body>
